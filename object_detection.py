@@ -1,9 +1,8 @@
 """Camera-based obstacle detection node for ROS 2.
 
-Publishes /camera_obstacle (Float32MultiArray: [dist_m, lateral_norm, confidence])
-  dist_m       — estimated distance to nearest obstacle [m], inf when none
-  lateral_norm — normalised lateral position [-1 = full right, +1 = full left]
-  confidence   — detection confidence [0, 1]
+Publishes:
+  /camera_obstacle (Float32MultiArray): [dist_m, lateral_norm, confidence]
+  /camera_obstacle/annotated (Image): Foxglove-ready visual debug stream
 """
 
 import math
@@ -15,24 +14,17 @@ from std_msgs.msg import Float32MultiArray
 from cv_bridge import CvBridge
 import cv2
 import numpy as np
+import message_filters
 
-
-IMAGE_TOPIC    = '/zed/zed_node/left/color/rect/image'
+COLOR_TOPIC = '/zed/zed_node/left/color/rect/image'
+DEPTH_TOPIC = '/zed/zed_node/depth/depth_registered'
 OBSTACLE_TOPIC = '/camera_obstacle'
+ANNOTATED_TOPIC = '/camera_obstacle/annotated'
 
-# ROI: fraction of image height where floor-level obstacles appear
-ROI_TOP    = 0.30
-ROI_BOTTOM = 0.88
+# Minimum contour area (px²)
+MIN_CONTOUR_AREA = 800
 
-# Minimum contour area (px²) — filters sensor noise and distant specks
-MIN_CONTOUR_AREA = 600
-
-# Pin-hole distance model: dist = FOCAL_PX * REAL_HEIGHT / pixel_height
-# Calibrate FOCAL_PX for your lens + resolution (ZED 720p ≈ 700 px)
-FOCAL_PX            = 700.0
-OBSTACLE_REAL_H_M   = 0.25   # expected real obstacle height [m]
-
-# HSV ranges for obstacle colors; red wraps around 0/180 so it needs two entries
+# HSV ranges for obstacle colors
 _COLOR_RANGES = [
     (np.array([0,   120,  60], np.uint8), np.array([10,  255, 255], np.uint8)),  # red low
     (np.array([165, 120,  60], np.uint8), np.array([180, 255, 255], np.uint8)),  # red high
@@ -40,112 +32,123 @@ _COLOR_RANGES = [
     (np.array([10,  150,  80], np.uint8), np.array([25,  255, 255], np.uint8)),  # orange
 ]
 
-# Morphological structuring element shared across frames
 _MORPH_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
 
 
 class CameraObstacleDetector(Node):
-    """Detect coloured obstacles from the ZED camera and publish range + bearing."""
-
     def __init__(self) -> None:
         super().__init__('camera_obstacle_detector')
 
-        # BEST_EFFORT + depth-1 matches ZED driver QoS and drops stale frames
         sensor_qos = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1,
         )
 
-        self._bridge: CvBridge    = CvBridge()
-        self._frame: np.ndarray | None = None
+        self._bridge = CvBridge()
 
-        self.create_subscription(Image, IMAGE_TOPIC, self._image_cb, sensor_qos)
-        self._pub = self.create_publisher(Float32MultiArray, OBSTACLE_TOPIC, 10)
-
-        self.create_timer(0.05, self._process)  # 20 Hz
-        self.get_logger().info('Camera obstacle detector ready.')
-
-    # ------------------------------------------------------------------
-    # ROS callbacks
-    # ------------------------------------------------------------------
-
-    def _image_cb(self, msg: Image) -> None:
-        # imgmsg_to_cv2 allocates a new array each call; the old one is GC'd
-        self._frame = self._bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-
-    # ------------------------------------------------------------------
-    # Detection pipeline (called at 20 Hz)
-    # ------------------------------------------------------------------
-
-    def _process(self) -> None:
-        if self._frame is None:
-            return
-
-        frame = self._frame   # capture reference; callback may replace but not mutate
-        h, w  = frame.shape[:2]
-
-        # Crop to ROI containing floor-level obstacles
-        y1  = int(h * ROI_TOP)
-        y2  = int(h * ROI_BOTTOM)
-        roi = frame[y1:y2]
-
-        hsv  = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = _build_color_mask(hsv)
-
-        best = _largest_contour(mask)
-        if best is None:
-            self._publish(float('inf'), 0.0, 0.0)
-            return
-
-        bx, by, bw, bh = cv2.boundingRect(best)
-        area = float(cv2.contourArea(best))
-
-        cx   = bx + bw / 2.0
-        dist = (FOCAL_PX * OBSTACLE_REAL_H_M / bh) if bh > 0 else float('inf')
-
-        # +1 = obstacle is on the left side of frame, -1 = right
-        lateral = (w / 2.0 - cx) / (w / 2.0)
-
-        # Confidence grows with contour-area fraction of ROI
-        roi_area  = float(w * (y2 - y1))
-        confidence = min(1.0, math.sqrt(area / (roi_area * 0.04)))
-
-        self._publish(dist, lateral, confidence)
-        self.get_logger().debug(
-            f'Obstacle  dist={dist:.2f} m  lat={lateral:+.2f}  conf={confidence:.2f}'
+        # Synchronize RGB and Depth topics
+        self.color_sub = message_filters.Subscriber(self, Image, COLOR_TOPIC, qos_profile=sensor_qos)
+        self.depth_sub = message_filters.Subscriber(self, Image, DEPTH_TOPIC, qos_profile=sensor_qos)
+        
+        self.ts = message_filters.ApproximateTimeSynchronizer(
+            [self.color_sub, self.depth_sub], queue_size=5, slop=0.05
         )
+        self.ts.registerCallback(self._sync_cb)
 
-    def _publish(self, dist: float, lateral: float, conf: float) -> None:
-        msg = Float32MultiArray()
-        msg.data = [dist, lateral, conf]
-        self._pub.publish(msg)
+        self.data_pub = self.create_publisher(Float32MultiArray, OBSTACLE_TOPIC, 10)
+        self.viz_pub  = self.create_publisher(Image, ANNOTATED_TOPIC, 10)
 
+        self.get_logger().info('ZED Depth-Fused Obstacle Detector ready.')
 
-# ------------------------------------------------------------------
-# Pure functions — no Node state, easy to unit-test
-# ------------------------------------------------------------------
+    def _sync_cb(self, color_msg: Image, depth_msg: Image) -> None:
+        """Processes synchronized color and depth frames."""
+        try:
+            color_frame = self._bridge.imgmsg_to_cv2(color_msg, desired_encoding='bgr8')
+            # Depth maps from ZED are typically 32-bit floats in meters
+            depth_frame = self._bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
+        except Exception as e:
+            self.get_logger().error(f"CV Bridge Error: {e}")
+            return
 
-def _build_color_mask(hsv: np.ndarray) -> np.ndarray:
-    """Union of all obstacle color masks, morphologically cleaned."""
-    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-    for lower, upper in _COLOR_RANGES:
-        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, lower, upper))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _MORPH_KERNEL)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,  _MORPH_KERNEL)
-    return mask
+        h, w = color_frame.shape[:2]
 
+        # 1. Create Exclusion Mask (Ignore sky and the car's hood)
+        # Define the polygon of the area we actually care about (the drivable floor)
+        floor_poly = np.array([
+            [0, int(h * 0.40)],           # Top left
+            [w, int(h * 0.40)],           # Top right
+            [w, int(h * 0.85)],           # Bottom right (above hood)
+            [int(w * 0.75), h],           # Hood right slant
+            [int(w * 0.25), h],           # Hood left slant
+            [0, int(h * 0.85)]            # Bottom left (above hood)
+        ], np.int32)
 
-def _largest_contour(mask: np.ndarray):
-    """Return the largest contour above MIN_CONTOUR_AREA, or None."""
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    valid = [c for c in contours if cv2.contourArea(c) >= MIN_CONTOUR_AREA]
-    return max(valid, key=cv2.contourArea) if valid else None
+        # 2. Apply Color Mask
+        hsv = cv2.cvtColor(color_frame, cv2.COLOR_BGR2HSV)
+        color_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        for lower, upper in _COLOR_RANGES:
+            color_mask = cv2.bitwise_or(color_mask, cv2.inRange(hsv, lower, upper))
+        
+        # Clean the mask
+        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, _MORPH_KERNEL)
+        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_OPEN,  _MORPH_KERNEL)
 
+        # Mask out anything outside our defined floor polygon
+        roi_mask = np.zeros_like(color_mask)
+        cv2.fillPoly(roi_mask, [floor_poly], 255)
+        final_mask = cv2.bitwise_and(color_mask, roi_mask)
 
-# ------------------------------------------------------------------
-# Entry point
-# ------------------------------------------------------------------
+        # 3. Find Contours
+        contours, _ = cv2.findContours(final_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        valid_contours = [c for c in contours if cv2.contourArea(c) >= MIN_CONTOUR_AREA]
+
+        dist, lateral, confidence = float('inf'), 0.0, 0.0
+
+        if valid_contours:
+            best = max(valid_contours, key=cv2.contourArea)
+            bx, by, bw, bh = cv2.boundingRect(best)
+            area = float(cv2.contourArea(best))
+
+            cx = int(bx + bw / 2.0)
+            cy = int(by + bh / 2.0)
+
+            # 4. Extract Depth (Take median of a 5x5 patch to avoid NaN holes)
+            patch_size = 5
+            x_min, x_max = max(0, cx - patch_size), min(w, cx + patch_size)
+            y_min, y_max = max(0, cy - patch_size), min(h, cy + patch_size)
+            
+            depth_patch = depth_frame[y_min:y_max, x_min:x_max]
+            valid_depths = depth_patch[np.isfinite(depth_patch) & (depth_patch > 0)]
+            
+            if len(valid_depths) > 0:
+                dist = float(np.median(valid_depths))
+            
+            lateral = (w / 2.0 - cx) / (w / 2.0)
+            roi_area = cv2.contourArea(floor_poly)
+            confidence = min(1.0, math.sqrt(area / (roi_area * 0.08)))
+
+            # --- Visual Annotations ---
+            # Draw Bounding Box and Centroid
+            cv2.rectangle(color_frame, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
+            cv2.circle(color_frame, (cx, cy), 5, (0, 0, 255), -1)
+            
+            # Write Data onto image
+            label = f"Dist: {dist:.2f}m | Conf: {confidence:.2f}"
+            cv2.putText(color_frame, label, (bx, by - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+        # Draw the exclusion polygon outline for debugging
+        cv2.polylines(color_frame, [floor_poly], isClosed=True, color=(255, 0, 255), thickness=2)
+
+        # Publish Data
+        data_msg = Float32MultiArray()
+        data_msg.data = [dist, lateral, confidence]
+        self.data_pub.publish(data_msg)
+
+        # Publish Annotated Image for Foxglove
+        viz_msg = self._bridge.cv2_to_imgmsg(color_frame, encoding='bgr8')
+        self.viz_pub.publish(viz_msg)
+
 
 def main(args=None) -> None:
     rclpy.init(args=args)
@@ -157,7 +160,6 @@ def main(args=None) -> None:
     finally:
         node.destroy_node()
         rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()
